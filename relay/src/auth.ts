@@ -1,6 +1,6 @@
-// 账号：用户名 + 密码，注册时给一个恢复码（忘了密码用它重置）。
+// 账号：用户名 + 密码。不做找回，登录后可以改密码。
 // 密码用 PBKDF2-SHA256（Workers 最多允许 10 万次迭代）加每人随机盐，再用 pepper（Cloudflare secret）做一次 HMAC；
-// 会话 token、恢复码、认领码都是高强度随机串，库里只存 SHA-256。
+// 会话 token、认领码都是高强度随机串，库里只存 SHA-256。
 // 日志里不出现用户名、密码、token、昵称
 import { CODE_CHARS, PASSWORD_MIN, USERNAME_RE, type AuthResult, type UserInfo } from '../../shared/src/protocol'
 import type { Env } from './env'
@@ -25,7 +25,7 @@ function fromB64url(s: string): Uint8Array {
 
 export const randomToken = (bytes = 32) => b64url(crypto.getRandomValues(new Uint8Array(bytes)))
 
-/** 好认好抄的随机码，比如 7KQM-3XHP-…（恢复码、认领码用） */
+/** 好认好抄的随机码，比如 7KQM-3XHP-…（认领码用） */
 export function randomCode(groups = 4): string {
   const bytes = crypto.getRandomValues(new Uint8Array(groups * 4))
   const chars = Array.from(bytes, (b) => CODE_CHARS[b % CODE_CHARS.length])
@@ -54,7 +54,7 @@ async function hashPassword(password: string, salt: Uint8Array, iter: number, pe
   return b64url(new Uint8Array(await crypto.subtle.sign('HMAC', mac, bits)))
 }
 
-interface UserRow { id: string; username: string; pw_hash: string; pw_salt: string; pw_iter: number; recovery_hash: string }
+interface UserRow { id: string; username: string; pw_hash: string; pw_salt: string; pw_iter: number }
 
 async function newSession(env: Env, userId: string): Promise<string> {
   const token = randomToken()
@@ -123,15 +123,14 @@ export async function handleAuth(request: Request, env: Env, path: string[]): Pr
       const exists = await env.DB.prepare('SELECT 1 FROM users WHERE username = ?').bind(username).first()
       if (exists) return fail(409, '这个用户名已经有人用了')
       const pw = await setPassword(env, body.password as string)
-      const recoveryCode = randomCode()
       const id = crypto.randomUUID()
       try {
-        await env.DB.prepare('INSERT INTO users (id, username, pw_hash, pw_salt, pw_iter, recovery_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-          .bind(id, username, pw.hash, pw.salt, pw.iter, await sha256(normalizeTypedCode(recoveryCode)), Date.now()).run()
+        await env.DB.prepare('INSERT INTO users (id, username, pw_hash, pw_salt, pw_iter, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+          .bind(id, username, pw.hash, pw.salt, pw.iter, Date.now()).run()
       } catch {
         return fail(409, '这个用户名已经有人用了')
       }
-      const result: AuthResult = { session: await newSession(env, id), user: { id, username }, recoveryCode }
+      const result: AuthResult = { session: await newSession(env, id), user: { id, username } }
       return json(result)
     }
 
@@ -139,7 +138,7 @@ export async function handleAuth(request: Request, env: Env, path: string[]): Pr
       const username = String(body.username ?? '').trim()
       const password = String(body.password ?? '')
       const row = username.length <= 32
-        ? await env.DB.prepare('SELECT id, username, pw_hash, pw_salt, pw_iter, recovery_hash FROM users WHERE username = ?').bind(username).first<UserRow>()
+        ? await env.DB.prepare('SELECT id, username, pw_hash, pw_salt, pw_iter FROM users WHERE username = ?').bind(username).first<UserRow>()
         : null
       if (!row) {
         // 用户名不存在时也算一遍哈希，免得从响应快慢看出用户名有没有
@@ -158,39 +157,38 @@ export async function handleAuth(request: Request, env: Env, path: string[]): Pr
       return json(result)
     }
 
-    case 'recover': {
-      // 用恢复码重置密码：成功后旧的会话全部作废，换一个新的恢复码
-      const username = String(body.username ?? '').trim()
-      const code = normalizeTypedCode(body.recoveryCode)
-      const bad = checkPassword(body.password)
+    case 'password': {
+      // 登录后改密码：要输旧密码；成功后这台以外的会话全部作废
+      const token = bearer(request)
+      const user = await userFromToken(env, token)
+      if (!user) return fail(401, '没有登录')
+      const bad = checkPassword(body.newPassword)
       if (bad) return fail(400, bad)
-      const row = username.length <= 32
-        ? await env.DB.prepare('SELECT id, username, pw_hash, pw_salt, pw_iter, recovery_hash FROM users WHERE username = ?').bind(username).first<UserRow>()
-        : null
-      if (!row) return fail(401, '用户名或恢复码不对')
+      const row = await env.DB.prepare('SELECT id, username, pw_hash, pw_salt, pw_iter FROM users WHERE id = ?').bind(user.id).first<UserRow>()
+      if (!row) return fail(401, '没有登录')
       const wait = await lockedFor(env, row.id)
       if (wait > 0) return fail(429, waitText(wait))
-      if (!equal(await sha256(code), row.recovery_hash)) {
+      const hash = await hashPassword(String(body.password ?? ''), fromB64url(row.pw_salt), row.pw_iter, env.PEPPER)
+      if (!equal(hash, row.pw_hash)) {
         await recordFailure(env, row.id)
-        return fail(401, '用户名或恢复码不对')
+        return fail(401, '旧密码不对')
       }
-      const pw = await setPassword(env, body.password as string)
-      const recoveryCode = randomCode()
+      const pw = await setPassword(env, body.newPassword as string)
       await env.DB.batch([
-        env.DB.prepare('UPDATE users SET pw_hash = ?, pw_salt = ?, pw_iter = ?, recovery_hash = ? WHERE id = ?')
-          .bind(pw.hash, pw.salt, pw.iter, await sha256(normalizeTypedCode(recoveryCode)), row.id),
-        env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(row.id),
+        env.DB.prepare('UPDATE users SET pw_hash = ?, pw_salt = ?, pw_iter = ? WHERE id = ?').bind(pw.hash, pw.salt, pw.iter, row.id),
+        env.DB.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?').bind(row.id, await sha256(token!)),
         env.DB.prepare('DELETE FROM login_failures WHERE user_id = ?').bind(row.id),
       ])
-      const result: AuthResult = { session: await newSession(env, row.id), user: { id: row.id, username: row.username }, recoveryCode }
-      return json(result)
+      return json({ ok: true })
     }
 
-    case 'recovery-code': {
-      // 登录后凭密码换一个新的恢复码（旧的作废）
+    case 'username': {
+      // 登录后改用户名：要输密码（用户名是登录用的，免得别人拿着你的手机改掉）。战绩跟着账号走，不受影响
       const user = await userFromRequest(env, request)
       if (!user) return fail(401, '没有登录')
-      const row = await env.DB.prepare('SELECT id, username, pw_hash, pw_salt, pw_iter, recovery_hash FROM users WHERE id = ?').bind(user.id).first<UserRow>()
+      const username = String(body.username ?? '').trim()
+      if (!USERNAME_RE.test(username)) return fail(400, '用户名要 2 到 16 个字，只能用文字、数字和下划线')
+      const row = await env.DB.prepare('SELECT id, username, pw_hash, pw_salt, pw_iter FROM users WHERE id = ?').bind(user.id).first<UserRow>()
       if (!row) return fail(401, '没有登录')
       const wait = await lockedFor(env, row.id)
       if (wait > 0) return fail(429, waitText(wait))
@@ -199,9 +197,15 @@ export async function handleAuth(request: Request, env: Env, path: string[]): Pr
         await recordFailure(env, row.id)
         return fail(401, '密码不对')
       }
-      const recoveryCode = randomCode()
-      await env.DB.prepare('UPDATE users SET recovery_hash = ? WHERE id = ?').bind(await sha256(normalizeTypedCode(recoveryCode)), row.id).run()
-      return json({ recoveryCode })
+      await clearFailures(env, row.id)
+      const taken = await env.DB.prepare('SELECT 1 FROM users WHERE username = ? AND id != ?').bind(username, row.id).first()
+      if (taken) return fail(409, '这个用户名已经有人用了')
+      try {
+        await env.DB.prepare('UPDATE users SET username = ? WHERE id = ?').bind(username, row.id).run()
+      } catch {
+        return fail(409, '这个用户名已经有人用了')
+      }
+      return json({ user: { id: row.id, username } })
     }
 
     case 'logout': {

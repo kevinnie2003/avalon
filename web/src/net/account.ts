@@ -34,25 +34,23 @@ function signedIn(r: AuthResult) {
   void claimAll()
 }
 
-export async function register(username: string, password: string): Promise<string> {
-  const r = await request<AuthResult>('/auth/register', { body: { username, password } })
-  signedIn(r)
-  return r.recoveryCode ?? ''
+export async function register(username: string, password: string) {
+  signedIn(await request<AuthResult>('/auth/register', { body: { username, password } }))
 }
 
 export async function login(username: string, password: string) {
   signedIn(await request<AuthResult>('/auth/login', { body: { username, password } }))
 }
 
-export async function recover(username: string, recoveryCode: string, password: string): Promise<string> {
-  const r = await request<AuthResult>('/auth/recover', { body: { username, recoveryCode, password } })
-  signedIn(r)
-  return r.recoveryCode ?? ''
+/** 改密码：要旧密码，改完其他设备都要重新登录 */
+export async function changePassword(password: string, newPassword: string) {
+  await request<{ ok: true }>('/auth/password', { body: { password, newPassword }, session: session() })
 }
 
-export async function newRecoveryCode(password: string): Promise<string> {
-  const r = await request<{ recoveryCode: string }>('/auth/recovery-code', { body: { password }, session: session() })
-  return r.recoveryCode
+/** 改用户名：要密码，战绩跟着账号走 */
+export async function changeUsername(username: string, password: string) {
+  const r = await request<{ user: UserInfo }>('/auth/username', { body: { username, password }, session: session() })
+  set({ user: r.user })
 }
 
 export async function logout() {
@@ -103,10 +101,20 @@ async function claimAllOnce(): Promise<number> {
   return ok
 }
 
-export const fetchStats = () => request<StatsInfo>('/me/stats', { session: session() })
+/** 登录失效（过期、在别的设备改了密码）就回到没登录 */
+async function signedInOnly<T>(p: Promise<T>): Promise<T> {
+  try {
+    return await p
+  } catch (e) {
+    if (e instanceof RelayError && e.status === 401) set({ session: null, user: null })
+    throw e
+  }
+}
+
+export const fetchStats = () => signedInOnly(request<StatsInfo>('/me/stats', { session: session() }))
 
 export const fetchGames = (before?: number) =>
-  request<{ games: GameSummary[] }>(`/me/games?limit=20${before ? `&before=${before}` : ''}`, { session: session() })
+  signedInOnly(request<{ games: GameSummary[] }>(`/me/games?limit=20${before ? `&before=${before}` : ''}`, { session: session() }))
 
 /** 一局的完整记录：登录了先按账号取，取不到再用本机的认领码看 */
 export async function fetchGame(id: string): Promise<GameRecord> {

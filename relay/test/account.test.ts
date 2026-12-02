@@ -1,21 +1,19 @@
-// 账号和战绩：注册登录、输错限流、恢复码；战绩只返回自己的；认领码只能认领自己那一座
+// 账号和战绩：注册登录、输错限流、改密码；战绩只返回自己的；认领码只能认领自己那一座
 import { env } from 'cloudflare:test'
 import { describe, expect, it } from 'vitest'
 import type { AuthResult, GameRecord, StatsInfo } from '../../shared/src/protocol'
 import { api, openRoom, playOut, register, settle } from './helpers'
 
 describe('注册和登录', () => {
-  it('注册给会话和恢复码；用户名不分大小写，不能重复；密码不存明文', async () => {
+  it('注册给会话；用户名不分大小写，不能重复；密码不存明文', async () => {
     const r = await register('Alice_A')
     expect(r.session.length).toBeGreaterThan(20)
-    expect(r.recoveryCode).toMatch(/^[0-9A-Z]{4}(-[0-9A-Z]{4}){3}$/)
     expect((await api('/auth/register', { body: { username: 'alice_a', password: 'password123' } })).status).toBe(409)
     expect((await api('/auth/register', { body: { username: 'a', password: 'password123' } })).status).toBe(400)
     expect((await api('/auth/register', { body: { username: 'bob b', password: 'password123' } })).status).toBe(400)
     expect((await api('/auth/register', { body: { username: 'shortpw', password: '123' } })).status).toBe(400)
     const row = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(r.user.id).first<Record<string, unknown>>()
     expect(JSON.stringify(row)).not.toContain('password123')
-    expect(JSON.stringify(row)).not.toContain(r.recoveryCode!)
     const sessions = await env.DB.prepare('SELECT token_hash FROM sessions WHERE user_id = ?').bind(r.user.id).all()
     expect(JSON.stringify(sessions.results)).not.toContain(r.session)
   })
@@ -41,18 +39,42 @@ describe('注册和登录', () => {
     expect(locked.body.error).toMatch(/秒后再试/)
   })
 
-  it('用恢复码重置密码：旧会话作废、换新恢复码，旧恢复码不能再用', async () => {
-    const r = await register('恢复测试')
-    const wrong = await api('/auth/recover', { body: { username: '恢复测试', recoveryCode: 'AAAA-BBBB-CCCC-DDDD', password: 'newpassword1' } })
-    expect(wrong.status).toBe(401)
-    // 输入时大小写、空格、横线都无所谓
-    const typed = r.recoveryCode!.toLowerCase().replace(/-/g, ' ')
-    const ok = await api<AuthResult>('/auth/recover', { body: { username: '恢复测试', recoveryCode: typed, password: 'newpassword1' } })
+  it('改密码：要旧密码；改完这台还登录着，其他设备掉线，旧密码不能再用', async () => {
+    const r = await register('改密测试')
+    const other = await api<AuthResult>('/auth/login', { body: { username: '改密测试', password: 'password123' } })
+    expect((await api('/auth/password', { body: { password: 'password123', newPassword: 'newpassword1' } })).status).toBe(401)
+    expect((await api('/auth/password', { session: r.session, body: { password: 'wrong-password', newPassword: 'newpassword1' } })).status).toBe(401)
+    expect((await api('/auth/password', { session: r.session, body: { password: 'password123', newPassword: '123' } })).status).toBe(400)
+    expect((await api('/auth/password', { session: r.session, body: { password: 'password123', newPassword: 'newpassword1' } })).status).toBe(200)
+    expect((await api('/auth/me', { session: r.session })).status).toBe(200)
+    expect((await api('/auth/me', { session: other.body.session })).status).toBe(401)
+    expect((await api('/auth/login', { body: { username: '改密测试', password: 'password123' } })).status).toBe(401)
+    expect((await api('/auth/login', { body: { username: '改密测试', password: 'newpassword1' } })).status).toBe(200)
+    expect((await api('/auth/recover', { body: { username: '改密测试', recoveryCode: 'AAAA-BBBB-CCCC-DDDD', password: 'x-password' } })).status).toBe(404)
+    const cols = await env.DB.prepare("SELECT name FROM pragma_table_info('users')").all<{ name: string }>()
+    expect(cols.results.map((c) => c.name)).not.toContain('recovery_hash')
+  })
+})
+
+describe('改用户名', () => {
+  it('要密码；不能和别人重名（不分大小写）；改完用新名字登录，会话不受影响', async () => {
+    const r = await register('改名前')
+    await register('Taken_Name')
+    const rename = (body: object, session: string | null = r.session) => api<{ user: { id: string; username: string } }>('/auth/username', { session: session ?? undefined, body })
+    expect((await rename({ username: '改名后', password: 'password123' }, null)).status).toBe(401)
+    expect((await rename({ username: '改名后', password: 'wrong-password' })).status).toBe(401)
+    expect((await rename({ username: 'a b', password: 'password123' })).status).toBe(400)
+    expect((await rename({ username: 'taken_name', password: 'password123' })).status).toBe(409)
+    const ok = await rename({ username: '改名后', password: 'password123' })
     expect(ok.status).toBe(200)
-    expect(ok.body.recoveryCode).not.toBe(r.recoveryCode)
-    expect((await api('/auth/me', { session: r.session })).status).toBe(401)
-    expect((await api('/auth/login', { body: { username: '恢复测试', password: 'newpassword1' } })).status).toBe(200)
-    expect((await api('/auth/recover', { body: { username: '恢复测试', recoveryCode: r.recoveryCode, password: 'another-pass' } })).status).toBe(401)
+    expect(ok.body.user).toEqual({ id: r.user.id, username: '改名后' })
+    // 和自己现在的名字一样不算重名
+    expect((await rename({ username: '改名后', password: 'password123' })).status).toBe(200)
+    expect((await api<{ user: { username: string } }>('/auth/me', { session: r.session })).body.user.username).toBe('改名后')
+    expect((await api('/auth/login', { body: { username: '改名前', password: 'password123' } })).status).toBe(401)
+    expect((await api('/auth/login', { body: { username: '改名后', password: 'password123' } })).status).toBe(200)
+    // 旧名字空出来了，别人可以注册
+    expect((await api('/auth/register', { body: { username: '改名前', password: 'password123' } })).status).toBe(200)
   })
 })
 
@@ -63,7 +85,7 @@ describe('战绩和复盘的权限', () => {
     const { players } = await openRoom(5, [alice.session])
     players[0].send({ type: 'start' })
     await players[0].waitFor('game', (m) => !!m.view)
-    const roles = await playOut(players, { assassinTarget: (r) => (r.indexOf('merlin') + 1) % 5 })
+    const roles = await playOut(players, { assassinTarget: (r) => r.findIndex((x) => x !== 'merlin' && x !== 'assassin') })
     const gameId = players[0].room().gameId!
     const bobCode = (await players[1].waitFor('claimCode')).code
     const daveCode = (await players[2].waitFor('claimCode')).code

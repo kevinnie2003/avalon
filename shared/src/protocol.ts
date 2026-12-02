@@ -104,11 +104,10 @@ export interface UserInfo {
   username: string
 }
 
-/** 注册、登录、用恢复码重置密码的结果；recoveryCode 只在注册和重置时给一次 */
+/** 注册、登录的结果 */
 export interface AuthResult {
   session: string
   user: UserInfo
-  recoveryCode?: string
 }
 
 /** 我的一局（列表里的一行） */
