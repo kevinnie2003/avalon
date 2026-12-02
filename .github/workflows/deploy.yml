@@ -1,0 +1,127 @@
+# 推到 main 后自动发布：改了 relay/ 就部署中转（Cloudflare Workers + D1），改了 web/ 就发布网页（GitHub Pages）。
+# shared/ 是两边共用的规则，改了它两个都发。中转部署失败时网页不发布
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+    paths: ['web/**', 'relay/**', 'shared/**', '.github/workflows/deploy.yml']
+  # 手动运行时两个都部署
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 一次只跑一个，后来的排队
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      web: ${{ steps.diff.outputs.web }}
+      relay: ${{ steps.diff.outputs.relay }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != push ] || [ -z "$BEFORE" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "web=true" >> "$GITHUB_OUTPUT"; echo "relay=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          files=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
+          echo "$files"
+          changed() { echo "$files" | grep -qx '.github/workflows/deploy.yml' || echo "$files" | grep -q "^shared/" || echo "$files" | grep -q "^$1/"; }
+          for part in web relay; do
+            if changed "$part"; then echo "$part=true"; else echo "$part=false"; fi >> "$GITHUB_OUTPUT"
+          done
+
+  # 规则引擎和隐藏信息的测试，不过就什么都不发
+  shared:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: shared
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: shared/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  relay:
+    needs: [changes, shared]
+    if: needs.changes.outputs.relay == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: relay
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: relay/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      # 包括“前端拿不到别人身份和任务票”“战绩只返回自己能看的”这些测试
+      - run: npm test
+      # Token 只有 Workers 和 D1 的编辑权限，存在仓库 Secrets；账号 ID 存在 Variables。PEPPER 早就存在 Cloudflare 上，部署不会动它
+      - run: npx wrangler d1 migrations apply avalon-db --remote
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      - run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+
+  build:
+    needs: [changes, shared, relay]
+    # 中转没改（跳过）或者部署成功了，才发布网页
+    if: always() && needs.shared.result == 'success' && needs.changes.outputs.web == 'true' && (needs.relay.result == 'success' || needs.relay.result == 'skipped')
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+        env:
+          BASE_PATH: /${{ github.event.repository.name }}/
+          # 中转地址，在仓库 Variables 里设 RELAY_URL
+          VITE_RELAY_URL: ${{ vars.RELAY_URL }}
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: web/dist
+
+  deploy:
+    needs: build
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

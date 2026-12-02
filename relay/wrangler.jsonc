@@ -1,0 +1,15 @@
+// 阿瓦隆的中转：每个房间一个 Durable Object，账号和战绩存在 D1
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "avalon-relay",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "durable_objects": {
+    "bindings": [{ "name": "ROOM", "class_name": "Room" }]
+  },
+  // database_id 是 `npx wrangler d1 create avalon-db` 给的
+  "d1_databases": [{ "binding": "DB", "database_name": "avalon-db", "database_id": "c54855a1-002f-4564-af98-b9a042ce7b4c", "migrations_dir": "migrations" }],
+  // 密码加的 pepper 用 `npx wrangler secret put PEPPER` 设置（本机开发放在 .dev.vars）
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  "observability": { "enabled": false }
+}

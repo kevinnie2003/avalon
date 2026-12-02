@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.local
+*.log
+.wrangler/
+.dev.vars
+.DS_Store
+.vscode/*
+.idea
