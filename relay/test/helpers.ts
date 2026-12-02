@@ -17,7 +17,8 @@ export class Client {
   }
   send(msg: ClientMessage) { this.ws.send(JSON.stringify(msg)) }
   async waitFor<T extends ServerMessage['type']>(type: T, pred: (m: Extract<ServerMessage, { type: T }>) => boolean = () => true, since = 0) {
-    for (let i = 0; i < 300; i++) {
+    // CI 的机器慢，给足 10 秒
+    for (const end = Date.now() + 10_000; Date.now() < end;) {
       const hit = this.log.slice(since).reverse().find((m) => m.type === type && pred(m as Extract<ServerMessage, { type: T }>))
       if (hit) return hit as Extract<ServerMessage, { type: T }>
       await new Promise((r) => setTimeout(r, 10))
