@@ -2,7 +2,7 @@
 import { env } from 'cloudflare:test'
 import { describe, expect, it } from 'vitest'
 import { knowledge } from '../../shared/src/view'
-import { openRoom, playOut, register, settle } from './helpers'
+import { openRoom, playOut, settle, signIn } from './helpers'
 
 /** 结束前公开部分里绝不能出现的字段 */
 const SECRET_KEYS = new Set(['roles', 'teams', 'cards', 'original', 'evil', 'loyaltyDeck', 'won'])
@@ -83,7 +83,7 @@ describe('隐藏信息', () => {
 
 describe('存档和认领码', () => {
   it('结束后整局写进 D1；登录的人自动记到名下，没登录的人各自收到自己的认领码', async () => {
-    const alice = await register()
+    const alice = await signIn()
     const { players } = await openRoom(5, [alice.session])
     players[0].send({ type: 'start' })
     await players[0].waitFor('game', (m) => !!m.view)

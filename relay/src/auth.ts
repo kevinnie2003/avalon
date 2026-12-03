@@ -1,16 +1,17 @@
-// 账号：用户名 + 密码。不做找回，登录后可以改密码。
-// 密码用 PBKDF2-SHA256（Workers 最多允许 10 万次迭代）加每人随机盐，再用 pepper（Cloudflare secret）做一次 HMAC；
-// 会话 token、认领码都是高强度随机串，库里只存 SHA-256。
-// 日志里不出现用户名、密码、token、昵称
-import { CODE_CHARS, PASSWORD_MIN, USERNAME_RE, type AuthResult, type UserInfo } from '../../shared/src/protocol'
+// 账号：只用 Google 登录。网页从 Google 拿到 ID token（JWT），这里验签名、签发方、受众和过期时间，
+// 然后用 HMAC(PEPPER, Google 账号的 sub) 当作这个人的键。库里不存 sub 原文、邮箱、头像和 Google 上的名字；
+// 昵称是自己起的，随时能改。会话 token、认领码都是高强度随机串，库里只存 SHA-256。
+// 日志里不出现昵称、token
+import { CODE_CHARS, GOOGLE_CLIENT_ID, cleanName, type AuthResult, type UserInfo } from '../../shared/src/protocol'
 import type { Env } from './env'
 import { bearer, fail, json, readBody } from './http'
 
-const PBKDF2_ITER = 100_000
 const SESSION_DAYS = 180
-const MAX_FAILS = 5
+const GOOGLE_CERTS = 'https://www.googleapis.com/oauth2/v3/certs'
+const GOOGLE_ISSUERS = ['accounts.google.com', 'https://accounts.google.com']
 
 const enc = new TextEncoder()
+const dec = new TextDecoder()
 
 export function b64url(bytes: Uint8Array): string {
   let s = ''
@@ -40,21 +41,70 @@ export async function sha256(s: string): Promise<string> {
   return b64url(new Uint8Array(buf))
 }
 
-function equal(a: string, b: string): boolean {
-  if (a.length !== b.length) return false
-  let x = 0
-  for (let i = 0; i < a.length; i++) x |= a.charCodeAt(i) ^ b.charCodeAt(i)
-  return x === 0
+async function hmac(secret: string, msg: string): Promise<string> {
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+  return b64url(new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(msg))))
 }
 
-async function hashPassword(password: string, salt: Uint8Array, iter: number, pepper: string): Promise<string> {
-  const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits'])
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, key, 256)
-  const mac = await crypto.subtle.importKey('raw', enc.encode(pepper), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
-  return b64url(new Uint8Array(await crypto.subtle.sign('HMAC', mac, bits)))
+// ——— Google 的 ID token ———
+
+interface Jwk { kid: string; kty: string; n: string; e: string }
+let certs: { keys: Jwk[]; until: number } | null = null
+
+/** Google 的公钥，按它给的 max-age 缓存；测试时用 GOOGLE_JWKS 里的假公钥 */
+async function googleKeys(env: Env, fresh = false): Promise<Jwk[]> {
+  if (env.GOOGLE_JWKS) return (JSON.parse(env.GOOGLE_JWKS) as { keys: Jwk[] }).keys
+  if (!fresh && certs && certs.until > Date.now()) return certs.keys
+  const res = await fetch(GOOGLE_CERTS)
+  if (!res.ok) throw new Error('拿不到 Google 公钥')
+  const maxAge = Number(/max-age=(\d+)/.exec(res.headers.get('cache-control') ?? '')?.[1] ?? 3600)
+  const { keys } = (await res.json()) as { keys: Jwk[] }
+  certs = { keys, until: Date.now() + Math.min(maxAge, 86_400) * 1000 }
+  return keys
 }
 
-interface UserRow { id: string; username: string; pw_hash: string; pw_salt: string; pw_iter: number }
+function parsePart(s: string): Record<string, unknown> | null {
+  try {
+    const v: unknown = JSON.parse(dec.decode(fromB64url(s)))
+    return v && typeof v === 'object' ? (v as Record<string, unknown>) : null
+  } catch {
+    return null
+  }
+}
+
+/** 验 Google 的 ID token：签名、签发方、受众（我们的客户端 ID）、过期时间都对才返回 sub，否则 null */
+export async function verifyGoogleToken(env: Env, token: unknown): Promise<string | null> {
+  if (typeof token !== 'string' || token.length > 8192) return null
+  const parts = token.split('.')
+  if (parts.length !== 3) return null
+  const header = parsePart(parts[0])
+  const payload = parsePart(parts[1])
+  if (!header || !payload || header.alg !== 'RS256' || typeof header.kid !== 'string') return null
+
+  let jwk = (await googleKeys(env)).find((k) => k.kid === header.kid)
+  // Google 换了密钥时缓存里还没有，重新拿一次
+  if (!jwk && !env.GOOGLE_JWKS) jwk = (await googleKeys(env, true)).find((k) => k.kid === header.kid)
+  if (!jwk || jwk.kty !== 'RSA') return null
+
+  let ok = false
+  try {
+    const key = await crypto.subtle.importKey('jwk', { kty: 'RSA', n: jwk.n, e: jwk.e, alg: 'RS256', ext: true }, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify'])
+    ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, fromB64url(parts[2]), enc.encode(`${parts[0]}.${parts[1]}`))
+  } catch {
+    return null
+  }
+  if (!ok) return null
+
+  const now = Date.now() / 1000
+  if (!GOOGLE_ISSUERS.includes(payload.iss as string)) return null
+  if (payload.aud !== GOOGLE_CLIENT_ID) return null
+  if (typeof payload.exp !== 'number' || payload.exp < now - 60) return null
+  if (typeof payload.iat === 'number' && payload.iat > now + 300) return null
+  if (typeof payload.sub !== 'string' || !payload.sub || payload.sub.length > 255) return null
+  return payload.sub
+}
+
+// ——— 会话 ———
 
 async function newSession(env: Env, userId: string): Promise<string> {
   const token = randomToken()
@@ -67,41 +117,14 @@ async function newSession(env: Env, userId: string): Promise<string> {
 /** 从会话 token 找到用户（过期或不存在是 null） */
 export async function userFromToken(env: Env, token: string | undefined | null): Promise<UserInfo | null> {
   if (!token || token.length > 200) return null
-  const row = await env.DB.prepare('SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?')
-    .bind(await sha256(token), Date.now()).first<{ id: string; username: string }>()
-  return row ? { id: row.id, username: row.username } : null
+  const row = await env.DB.prepare('SELECT u.id, u.name FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?')
+    .bind(await sha256(token), Date.now()).first<{ id: string; name: string }>()
+  return row ? { id: row.id, name: row.name } : null
 }
 
 export const userFromRequest = (env: Env, request: Request) => userFromToken(env, bearer(request))
 
-/** 连续输错的人要等一会儿：5 次之后从 30 秒起翻倍，最多 15 分钟 */
-async function lockedFor(env: Env, userId: string): Promise<number> {
-  const row = await env.DB.prepare('SELECT locked_until FROM login_failures WHERE user_id = ?').bind(userId).first<{ locked_until: number }>()
-  return row ? Math.max(0, row.locked_until - Date.now()) : 0
-}
-
-async function recordFailure(env: Env, userId: string) {
-  const row = await env.DB.prepare('SELECT fails FROM login_failures WHERE user_id = ?').bind(userId).first<{ fails: number }>()
-  const fails = (row?.fails ?? 0) + 1
-  const lock = fails >= MAX_FAILS ? Math.min(15 * 60_000, 30_000 * 2 ** (fails - MAX_FAILS)) : 0
-  await env.DB.prepare('INSERT INTO login_failures (user_id, fails, locked_until) VALUES (?1, ?2, ?3) ON CONFLICT(user_id) DO UPDATE SET fails = ?2, locked_until = ?3')
-    .bind(userId, fails, Date.now() + lock).run()
-}
-
-const clearFailures = (env: Env, userId: string) => env.DB.prepare('DELETE FROM login_failures WHERE user_id = ?').bind(userId).run()
-
-const waitText = (ms: number) => `试错太多次了，请 ${Math.ceil(ms / 1000)} 秒后再试`
-
-function checkPassword(password: unknown): string | null {
-  if (typeof password !== 'string' || password.length < PASSWORD_MIN) return `密码至少 ${PASSWORD_MIN} 位`
-  if (password.length > 200) return '密码太长了'
-  return null
-}
-
-async function setPassword(env: Env, password: string) {
-  const salt = crypto.getRandomValues(new Uint8Array(16))
-  return { hash: await hashPassword(password, salt, PBKDF2_ITER, env.PEPPER!), salt: b64url(salt), iter: PBKDF2_ITER }
-}
+const defaultName = () => `玩家${1000 + (crypto.getRandomValues(new Uint16Array(1))[0] % 9000)}`
 
 /** /auth/... 的请求；不是账号接口返回 null */
 export async function handleAuth(request: Request, env: Env, path: string[]): Promise<Response | null> {
@@ -115,97 +138,45 @@ export async function handleAuth(request: Request, env: Env, path: string[]): Pr
   const body = await readBody(request)
 
   switch (path[1]) {
-    case 'register': {
-      const username = String(body.username ?? '').trim()
-      if (!USERNAME_RE.test(username)) return fail(400, '用户名要 2 到 16 个字，只能用文字、数字和下划线')
-      const bad = checkPassword(body.password)
-      if (bad) return fail(400, bad)
-      const exists = await env.DB.prepare('SELECT 1 FROM users WHERE username = ?').bind(username).first()
-      if (exists) return fail(409, '这个用户名已经有人用了')
-      const pw = await setPassword(env, body.password as string)
-      const id = crypto.randomUUID()
-      try {
-        await env.DB.prepare('INSERT INTO users (id, username, pw_hash, pw_salt, pw_iter, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-          .bind(id, username, pw.hash, pw.salt, pw.iter, Date.now()).run()
-      } catch {
-        return fail(409, '这个用户名已经有人用了')
+    case 'google': {
+      // 用 Google 登录；第一次登录自动建账号，昵称先用网页带来的（房间里的名字），没有就随机一个
+      const sub = await verifyGoogleToken(env, body.credential)
+      if (!sub) return fail(401, 'Google 登录没有成功，请再试一次')
+      const key = await hmac(env.PEPPER, `google:${sub}`)
+      const find = () => env.DB.prepare('SELECT id, name FROM users WHERE google_key = ?').bind(key).first<UserInfo>()
+      let user = await find()
+      if (!user) {
+        const id = crypto.randomUUID()
+        const name = cleanName(body.name) || defaultName()
+        // 同一个人在两台手机上同时第一次登录，只会建一个账号
+        await env.DB.prepare('INSERT INTO users (id, google_key, name, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(google_key) DO NOTHING')
+          .bind(id, key, name, Date.now()).run()
+        user = await find()
+        if (!user) return fail(500, '出错了，请再试一次')
       }
-      const result: AuthResult = { session: await newSession(env, id), user: { id, username } }
+      const result: AuthResult = { session: await newSession(env, user.id), user: { id: user.id, name: user.name } }
       return json(result)
     }
 
-    case 'login': {
-      const username = String(body.username ?? '').trim()
-      const password = String(body.password ?? '')
-      const row = username.length <= 32
-        ? await env.DB.prepare('SELECT id, username, pw_hash, pw_salt, pw_iter FROM users WHERE username = ?').bind(username).first<UserRow>()
-        : null
-      if (!row) {
-        // 用户名不存在时也算一遍哈希，免得从响应快慢看出用户名有没有
-        await hashPassword(password, new Uint8Array(16), PBKDF2_ITER, env.PEPPER)
-        return fail(401, '用户名或密码不对')
-      }
-      const wait = await lockedFor(env, row.id)
-      if (wait > 0) return fail(429, waitText(wait))
-      const hash = await hashPassword(password, fromB64url(row.pw_salt), row.pw_iter, env.PEPPER)
-      if (!equal(hash, row.pw_hash)) {
-        await recordFailure(env, row.id)
-        return fail(401, '用户名或密码不对')
-      }
-      await clearFailures(env, row.id)
-      const result: AuthResult = { session: await newSession(env, row.id), user: { id: row.id, username: row.username } }
-      return json(result)
-    }
-
-    case 'password': {
-      // 登录后改密码：要输旧密码；成功后这台以外的会话全部作废
-      const token = bearer(request)
-      const user = await userFromToken(env, token)
-      if (!user) return fail(401, '没有登录')
-      const bad = checkPassword(body.newPassword)
-      if (bad) return fail(400, bad)
-      const row = await env.DB.prepare('SELECT id, username, pw_hash, pw_salt, pw_iter FROM users WHERE id = ?').bind(user.id).first<UserRow>()
-      if (!row) return fail(401, '没有登录')
-      const wait = await lockedFor(env, row.id)
-      if (wait > 0) return fail(429, waitText(wait))
-      const hash = await hashPassword(String(body.password ?? ''), fromB64url(row.pw_salt), row.pw_iter, env.PEPPER)
-      if (!equal(hash, row.pw_hash)) {
-        await recordFailure(env, row.id)
-        return fail(401, '旧密码不对')
-      }
-      const pw = await setPassword(env, body.newPassword as string)
-      await env.DB.batch([
-        env.DB.prepare('UPDATE users SET pw_hash = ?, pw_salt = ?, pw_iter = ? WHERE id = ?').bind(pw.hash, pw.salt, pw.iter, row.id),
-        env.DB.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?').bind(row.id, await sha256(token!)),
-        env.DB.prepare('DELETE FROM login_failures WHERE user_id = ?').bind(row.id),
-      ])
-      return json({ ok: true })
-    }
-
-    case 'username': {
-      // 登录后改用户名：要输密码（用户名是登录用的，免得别人拿着你的手机改掉）。战绩跟着账号走，不受影响
+    case 'name': {
       const user = await userFromRequest(env, request)
       if (!user) return fail(401, '没有登录')
-      const username = String(body.username ?? '').trim()
-      if (!USERNAME_RE.test(username)) return fail(400, '用户名要 2 到 16 个字，只能用文字、数字和下划线')
-      const row = await env.DB.prepare('SELECT id, username, pw_hash, pw_salt, pw_iter FROM users WHERE id = ?').bind(user.id).first<UserRow>()
-      if (!row) return fail(401, '没有登录')
-      const wait = await lockedFor(env, row.id)
-      if (wait > 0) return fail(429, waitText(wait))
-      const hash = await hashPassword(String(body.password ?? ''), fromB64url(row.pw_salt), row.pw_iter, env.PEPPER)
-      if (!equal(hash, row.pw_hash)) {
-        await recordFailure(env, row.id)
-        return fail(401, '密码不对')
-      }
-      await clearFailures(env, row.id)
-      const taken = await env.DB.prepare('SELECT 1 FROM users WHERE username = ? AND id != ?').bind(username, row.id).first()
-      if (taken) return fail(409, '这个用户名已经有人用了')
-      try {
-        await env.DB.prepare('UPDATE users SET username = ? WHERE id = ?').bind(username, row.id).run()
-      } catch {
-        return fail(409, '这个用户名已经有人用了')
-      }
-      return json({ user: { id: row.id, username } })
+      const name = cleanName(body.name)
+      if (!name) return fail(400, '昵称不能是空的')
+      await env.DB.prepare('UPDATE users SET name = ? WHERE id = ?').bind(name, user.id).run()
+      return json({ user: { id: user.id, name } })
+    }
+
+    case 'delete': {
+      // 删除账号：会话全部作废，打过的局留着，但不再和任何账号关联
+      const user = await userFromRequest(env, request)
+      if (!user) return fail(401, '没有登录')
+      await env.DB.batch([
+        env.DB.prepare('UPDATE game_players SET user_id = NULL WHERE user_id = ?').bind(user.id),
+        env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(user.id),
+        env.DB.prepare('DELETE FROM users WHERE id = ?').bind(user.id),
+      ])
+      return json({ ok: true })
     }
 
     case 'logout': {

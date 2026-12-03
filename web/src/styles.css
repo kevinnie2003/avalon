@@ -214,6 +214,10 @@ h1, h2, h3 { margin: 0; font-family: var(--display); font-weight: 900; }
 .wl.w { background: var(--brass); color: #22180a; }
 .wl.l { box-shadow: inset 0 0 0 1.5px var(--faint); color: var(--faint); }
 .tabs { display: flex; gap: 22px; border-bottom: 1px solid var(--line); }
+.signin { display: flex; flex-direction: column; align-items: center; gap: 14px; margin-top: 22vh; text-align: center; }
+.gbtn { width: 100%; min-height: 44px; display: flex; justify-content: center; color-scheme: light; }
+.gbtn iframe { color-scheme: light; }
+.gbtn.hidden { visibility: hidden; min-height: 0; height: 0; overflow: hidden; }
 .tabs button { background: none; border: 0; padding: 10px 0; color: var(--muted); font-family: var(--display); font-weight: 900; font-size: 16px; border-bottom: 2px solid transparent; margin-bottom: -1px; }
 .tabs button.on { color: var(--ivory); border-bottom-color: var(--brass); }
 

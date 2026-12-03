@@ -1,87 +1,94 @@
-// 账号和战绩：注册登录、输错限流、改密码；战绩只返回自己的；认领码只能认领自己那一座
+// 账号和战绩：只能用 Google 登录（假的、过期的、别的应用的 token 都不行）；库里不存 Google 的个人信息；
+// 战绩只返回自己的；认领码只能认领自己那一座
 import { env } from 'cloudflare:test'
 import { describe, expect, it } from 'vitest'
-import type { AuthResult, GameRecord, StatsInfo } from '../../shared/src/protocol'
-import { api, openRoom, playOut, register, settle } from './helpers'
+import type { AuthResult, GameRecord, StatsInfo, UserInfo } from '../../shared/src/protocol'
+import { api, googleToken, openRoom, playOut, settle, signIn } from './helpers'
 
-describe('注册和登录', () => {
-  it('注册给会话；用户名不分大小写，不能重复；密码不存明文', async () => {
-    const r = await register('Alice_A')
-    expect(r.session.length).toBeGreaterThan(20)
-    expect((await api('/auth/register', { body: { username: 'alice_a', password: 'password123' } })).status).toBe(409)
-    expect((await api('/auth/register', { body: { username: 'a', password: 'password123' } })).status).toBe(400)
-    expect((await api('/auth/register', { body: { username: 'bob b', password: 'password123' } })).status).toBe(400)
-    expect((await api('/auth/register', { body: { username: 'shortpw', password: '123' } })).status).toBe(400)
-    const row = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(r.user.id).first<Record<string, unknown>>()
-    expect(JSON.stringify(row)).not.toContain('password123')
-    const sessions = await env.DB.prepare('SELECT token_hash FROM sessions WHERE user_id = ?').bind(r.user.id).all()
-    expect(JSON.stringify(sessions.results)).not.toContain(r.session)
+const google = async (credential: unknown, name?: string) => api<AuthResult>('/auth/google', { body: { credential, name } })
+
+describe('Google 登录', () => {
+  it('第一次登录自动建账号，昵称用网页带来的；同一个 Google 账号再登录还是这个账号', async () => {
+    const a = await signIn('google-sub-alice', '  爱丽丝  ')
+    expect(a.session.length).toBeGreaterThan(20)
+    expect(a.user.name).toBe('爱丽丝')
+    const again = await signIn('google-sub-alice', '别的名字')
+    expect(again.user).toEqual(a.user)
+    expect(again.session).not.toBe(a.session)
+    // 没带昵称就随机一个
+    expect((await signIn()).user.name).toMatch(/^玩家\d{4}$/)
   })
 
-  it('登录、查自己、退出', async () => {
-    await register('登录测试')
-    const bad = await api('/auth/login', { body: { username: '登录测试', password: 'wrong-password' } })
-    expect(bad.status).toBe(401)
-    const ok = await api<AuthResult>('/auth/login', { body: { username: '登录测试', password: 'password123' } })
-    expect(ok.status).toBe(200)
-    const me = await api<{ user: { username: string } }>('/auth/me', { session: ok.body.session })
-    expect(me.body.user.username).toBe('登录测试')
-    await api('/auth/logout', { method: 'POST', session: ok.body.session, body: {} })
-    expect((await api('/auth/me', { session: ok.body.session })).status).toBe(401)
+  it('库里不存 Google 的 sub、邮箱、名字，也不存会话 token 原文', async () => {
+    const a = await signIn('google-sub-private-123')
+    const row = await env.DB.prepare('SELECT * FROM users WHERE id = ?').bind(a.user.id).first<Record<string, unknown>>()
+    const text = JSON.stringify(row)
+    for (const secret of ['google-sub-private-123', 'someone@example.com', 'Google 上的名字']) expect(text).not.toContain(secret)
+    expect(Object.keys(row!).sort()).toEqual(['created_at', 'google_key', 'id', 'name'])
+    const sessions = await env.DB.prepare('SELECT * FROM sessions WHERE user_id = ?').bind(a.user.id).all()
+    expect(JSON.stringify(sessions.results)).not.toContain(a.session)
+  })
+
+  it('假的、过期的、别的应用的、被改过的 token 都登不进', async () => {
+    const now = Math.floor(Date.now() / 1000)
+    const bad = [
+      undefined,
+      'not-a-jwt',
+      await googleToken({ aud: 'someone-else.apps.googleusercontent.com' }),
+      await googleToken({ iss: 'https://evil.example.com' }),
+      await googleToken({ exp: now - 3600 }),
+      await googleToken({ sub: '' }),
+      await googleToken({}, { kid: 'unknown-key' }),
+      await googleToken({}, { alg: 'HS256' }),
+    ]
+    // 改了内容但签名还是原来的
+    const [h, , sig] = (await googleToken({ sub: 'victim' })).split('.')
+    const forged = btoa(JSON.stringify({ iss: 'https://accounts.google.com', aud: 'x', sub: 'attacker', exp: now + 3600 })).replace(/=+$/, '')
+    bad.push(`${h}.${forged}.${sig}`)
+    bad.push(`${h}.${(await googleToken({ sub: 'victim' })).split('.')[1]}.`)
+    for (const credential of bad) expect((await google(credential)).status).toBe(401)
+    // 旧的用户名密码接口没有了
+    expect((await api('/auth/login', { body: { username: 'a', password: 'password123' } })).status).toBe(404)
+    expect((await api('/auth/register', { body: { username: 'a', password: 'password123' } })).status).toBe(404)
+  })
+
+  it('查自己、改昵称、退出', async () => {
+    const a = await signIn(undefined, '原来的')
+    const me = await api<{ user: UserInfo }>('/auth/me', { session: a.session })
+    expect(me.body.user).toEqual(a.user)
+    expect((await api('/auth/name', { body: { name: '新昵称' } })).status).toBe(401)
+    expect((await api('/auth/name', { session: a.session, body: { name: '   ' } })).status).toBe(400)
+    const renamed = await api<{ user: UserInfo }>('/auth/name', { session: a.session, body: { name: '一个特别特别特别长的昵称啊啊啊' } })
+    expect(renamed.body.user.name.length).toBeLessThanOrEqual(12)
+    expect((await api<{ user: UserInfo }>('/auth/me', { session: a.session })).body.user.name).toBe(renamed.body.user.name)
+    await api('/auth/logout', { method: 'POST', session: a.session, body: {} })
+    expect((await api('/auth/me', { session: a.session })).status).toBe(401)
     expect((await api('/auth/me')).status).toBe(401)
   })
 
-  it('连续输错 5 次要等一会儿，等待期间密码对了也不行', async () => {
-    await register('限流测试')
-    for (let i = 0; i < 5; i++) await api('/auth/login', { body: { username: '限流测试', password: 'wrong-password' } })
-    const locked = await api<{ error: string }>('/auth/login', { body: { username: '限流测试', password: 'password123' } })
-    expect(locked.status).toBe(429)
-    expect(locked.body.error).toMatch(/秒后再试/)
-  })
-
-  it('改密码：要旧密码；改完这台还登录着，其他设备掉线，旧密码不能再用', async () => {
-    const r = await register('改密测试')
-    const other = await api<AuthResult>('/auth/login', { body: { username: '改密测试', password: 'password123' } })
-    expect((await api('/auth/password', { body: { password: 'password123', newPassword: 'newpassword1' } })).status).toBe(401)
-    expect((await api('/auth/password', { session: r.session, body: { password: 'wrong-password', newPassword: 'newpassword1' } })).status).toBe(401)
-    expect((await api('/auth/password', { session: r.session, body: { password: 'password123', newPassword: '123' } })).status).toBe(400)
-    expect((await api('/auth/password', { session: r.session, body: { password: 'password123', newPassword: 'newpassword1' } })).status).toBe(200)
-    expect((await api('/auth/me', { session: r.session })).status).toBe(200)
-    expect((await api('/auth/me', { session: other.body.session })).status).toBe(401)
-    expect((await api('/auth/login', { body: { username: '改密测试', password: 'password123' } })).status).toBe(401)
-    expect((await api('/auth/login', { body: { username: '改密测试', password: 'newpassword1' } })).status).toBe(200)
-    expect((await api('/auth/recover', { body: { username: '改密测试', recoveryCode: 'AAAA-BBBB-CCCC-DDDD', password: 'x-password' } })).status).toBe(404)
-    const cols = await env.DB.prepare("SELECT name FROM pragma_table_info('users')").all<{ name: string }>()
-    expect(cols.results.map((c) => c.name)).not.toContain('recovery_hash')
-  })
-})
-
-describe('改用户名', () => {
-  it('要密码；不能和别人重名（不分大小写）；改完用新名字登录，会话不受影响', async () => {
-    const r = await register('改名前')
-    await register('Taken_Name')
-    const rename = (body: object, session: string | null = r.session) => api<{ user: { id: string; username: string } }>('/auth/username', { session: session ?? undefined, body })
-    expect((await rename({ username: '改名后', password: 'password123' }, null)).status).toBe(401)
-    expect((await rename({ username: '改名后', password: 'wrong-password' })).status).toBe(401)
-    expect((await rename({ username: 'a b', password: 'password123' })).status).toBe(400)
-    expect((await rename({ username: 'taken_name', password: 'password123' })).status).toBe(409)
-    const ok = await rename({ username: '改名后', password: 'password123' })
-    expect(ok.status).toBe(200)
-    expect(ok.body.user).toEqual({ id: r.user.id, username: '改名后' })
-    // 和自己现在的名字一样不算重名
-    expect((await rename({ username: '改名后', password: 'password123' })).status).toBe(200)
-    expect((await api<{ user: { username: string } }>('/auth/me', { session: r.session })).body.user.username).toBe('改名后')
-    expect((await api('/auth/login', { body: { username: '改名前', password: 'password123' } })).status).toBe(401)
-    expect((await api('/auth/login', { body: { username: '改名后', password: 'password123' } })).status).toBe(200)
-    // 旧名字空出来了，别人可以注册
-    expect((await api('/auth/register', { body: { username: '改名前', password: 'password123' } })).status).toBe(200)
+  it('删除账号：会话作废，打过的局不再关联；同一个 Google 账号再登录是新账号', async () => {
+    const a = await signIn('google-sub-leaver')
+    const { players } = await openRoom(5, [a.session])
+    players[0].send({ type: 'start' })
+    await players[0].waitFor('game', (m) => !!m.view)
+    await playOut(players)
+    await settle()
+    expect((await api<StatsInfo>('/me/stats', { session: a.session })).body.total.games).toBe(1)
+    expect((await api('/auth/delete', { body: {} })).status).toBe(401)
+    expect((await api('/auth/delete', { session: a.session, body: {} })).status).toBe(200)
+    expect((await api('/auth/me', { session: a.session })).status).toBe(401)
+    expect(await env.DB.prepare('SELECT 1 FROM users WHERE id = ?').bind(a.user.id).first()).toBeNull()
+    expect(await env.DB.prepare('SELECT 1 FROM game_players WHERE user_id = ?').bind(a.user.id).first()).toBeNull()
+    const back = await signIn('google-sub-leaver')
+    expect(back.user.id).not.toBe(a.user.id)
+    expect((await api<StatsInfo>('/me/stats', { session: back.session })).body.total.games).toBe(0)
   })
 })
 
 describe('战绩和复盘的权限', () => {
   it('只能看自己的战绩和自己参加的对局；认领码只能认领自己那一座，用一次就失效', async () => {
-    const alice = await register()
-    const carol = await register()
+    const alice = await signIn()
+    const carol = await signIn()
     const { players } = await openRoom(5, [alice.session])
     players[0].send({ type: 'start' })
     await players[0].waitFor('game', (m) => !!m.view)
@@ -115,7 +122,7 @@ describe('战绩和复盘的权限', () => {
 
     // 认领：要登录；码要对；同一局一个账号只能认领一座
     expect((await api(`/games/${gameId}/claim`, { body: { seat: 1, code: bobCode } })).status).toBe(401)
-    const bob = await register()
+    const bob = await signIn()
     expect((await api(`/games/${gameId}/claim`, { session: bob.session, body: { seat: 1, code: daveCode } })).status).toBe(404)
     expect((await api(`/games/${gameId}/claim`, { session: alice.session, body: { seat: 1, code: bobCode } })).status).toBe(409)
     expect((await api(`/games/${gameId}/claim`, { session: bob.session, body: { seat: 1, code: bobCode } })).status).toBe(200)
@@ -127,7 +134,7 @@ describe('战绩和复盘的权限', () => {
   })
 
   it('入座后再登录，这局也会记到名下', async () => {
-    const erin = await register()
+    const erin = await signIn()
     const { players } = await openRoom(5)
     players[3].send({ type: 'auth', session: erin.session })
     await players[3].waitFor('user', (m) => m.user?.id === erin.user.id)

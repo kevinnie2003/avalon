@@ -1,0 +1,24 @@
+{
+ "note": "只给测试用的假 Google 签名密钥，不是任何真实密钥",
+ "public": {
+  "kty": "RSA",
+  "n": "8aE0NkuRejSPNO7IH1RLo7o1k19mbKevxgug8mW44g121v2uSkHvKn2svDwtsSvv9AqX7WQ6Ha8Z-CYuuQy3t682kWcEJTLsq3xgGsR2XcB2VDMkEUvTdc-17Aov2zrCcvZnZndHbnvSq39cRhEfPtj_fhzLqr69LCrnnqtJjQEMvWlREK9LUx87fdoI0hWQK_OQxVOCZgEGo650_n8_DtyFsJgh7-AjDVbFE86GhkmmYx9mFRzKm1xa_XKDOb_WRhlXDIRU0TVG7VKvua75-KZzSGInCdEQx3HUtKeNCkHeyfTGzenc65AmcKYr-LHXgUCYtnGC2y-gHjEeSgwgaw",
+  "e": "AQAB",
+  "kid": "test-key",
+  "alg": "RS256",
+  "use": "sig"
+ },
+ "private": {
+  "kty": "RSA",
+  "n": "8aE0NkuRejSPNO7IH1RLo7o1k19mbKevxgug8mW44g121v2uSkHvKn2svDwtsSvv9AqX7WQ6Ha8Z-CYuuQy3t682kWcEJTLsq3xgGsR2XcB2VDMkEUvTdc-17Aov2zrCcvZnZndHbnvSq39cRhEfPtj_fhzLqr69LCrnnqtJjQEMvWlREK9LUx87fdoI0hWQK_OQxVOCZgEGo650_n8_DtyFsJgh7-AjDVbFE86GhkmmYx9mFRzKm1xa_XKDOb_WRhlXDIRU0TVG7VKvua75-KZzSGInCdEQx3HUtKeNCkHeyfTGzenc65AmcKYr-LHXgUCYtnGC2y-gHjEeSgwgaw",
+  "e": "AQAB",
+  "d": "Q3h8F90qFjGu-1zhzL3BEUrhwvEUrKp2TprYqlb1NUoFMStNC7c1jWviW_2B1MMsEb0Th1pBUCCg48Xlrg57DnOCjT9yzOBXbdshCthpJOylHgXZwGqn9XG2nt6JVnIl8ewUG2ybKaKxxOmfXoFRdD8ruI9Z36e7MyYX3xp9Qz3I2S07t_4CH3PLo-zEzzuVDPj82UqruGNwv0Vxn6QZIZ7hhxbDBDEz7Rq56iBTotC90fmTYmk-BCvBYvGiohLnApbVLCK51Lbi08KQqkgJ_fxSJbfIoJSSU2Zc6YD0-kHAcG7xFd7zn7mgyLTN4O3x6pccl1P7QXF1CwlPovsjwQ",
+  "p": "_76viwPk5d52UMVRW6y45HHiIiBCJjhXcbRRvVzX4R06lAxvtVSNx7K9-8Y3gkwmCb3oG2uJV0dtfg1Tem7Pg3rcyHufdqAtJiTpJD4rsT0OpPs_rLmmXocR1rs-O1AkfjLjCpWIVt3vDWWg8msH8HN89dQhU-bj_zJFIe6nPEk",
+  "q": "8d7p09qhLtJqbSiqIMBpUB5eg7VbmZNYw9gqZmx4ofZx1VsTL_b5m8iDiWOa9vo7VBaJMVB8HFoekmwiUE8WBdVIbEd7FUKl4A91EN7TTDrOIzbknQA-k3nVGq6ECBl7ZvBFsodHXwOmzFmsN9m18wVbO7j0GWQkXlOhwBaHbxM",
+  "dp": "fB7Q1bhDHGk2pQbO8J5Icd7vsD5VvHT1w6KPVUc9Iu1ro7TRdoEd-oC-gfZ2tE8-2tWHU9-CHZD2DAptrGshXZ-AjfCpuQoOP4gEeumNjQykEeA6zBqiKxiEyOHBV0oTHAiYdmeSbw5xWeAsF9toVAPI7wpQToctuopsUQahtbk",
+  "dq": "AZRfGo8W9mNRZp0ZX1ViWq-YFmwcyQf5UG4c-MZEk2o0nBwYJ_wI7UeF9GO-I1bHBGmRQ80uwlCkWnhyUOvzTN5ztqFQ4Haq9qejMBUEdD7-EaTOIWhbAEOPbLkvC45_C9EN43iWsrwnXrZHNaYqVgf27JDspy3MPwF00PhUshk",
+  "qi": "IMxaQX-kc29ErhIU4rKrMKPv56PBl7v-tKJnLrno6EEqVJXcRGrIEdO9beoqXVcHrfyLf-WOqBWw9DdyRc7d2gvOsfar05p3VDMG3LHHMX9Sn_7vyNVYyKM2iFfSoVEG5kQJYg1xS6QyPjSC1Wrqw3aRWkpsLFUptlugxPuqzSI",
+  "kid": "test-key",
+  "alg": "RS256"
+ }
+}

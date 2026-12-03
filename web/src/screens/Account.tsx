@@ -1,9 +1,10 @@
-// 登录、注册；登录后看战绩、改密码。忘了密码没法找回
-import { useEffect, useState } from 'react'
-import { PASSWORD_MIN, type GameSummary, type StatsInfo } from '../../../shared/src/protocol'
+// 登录（只用 Google）；登录后看战绩、改昵称、删除账号
+import { useEffect, useRef, useState } from 'react'
+import { NAME_MAX, type GameSummary, type StatsInfo } from '../../../shared/src/protocol'
 import { ROLES, ROLE_NAME } from '../../../shared/src/roles'
 import { go } from '../nav'
-import { changePassword, changeUsername, claimAll, fetchGames, fetchStats, login, logout, register, useAccount } from '../net/account'
+import { claimAll, deleteAccount, fetchGames, fetchStats, logout, rename, signInWithGoogle, useAccount } from '../net/account'
+import { renderGoogleButton } from '../net/google'
 import { showError } from '../net/room'
 import { END_TEXT, percent, timeText } from '../text'
 import { Bar, Sheet } from '../ui/kit'
@@ -14,62 +15,51 @@ export function Account() {
   const user = useAccount((s) => s.user)
   return (
     <>
-      <Bar title={user?.username} onBack={() => go({ page: 'home' })} right={user ? <button className="text-btn" onClick={() => void logout()}>退出</button> : null} />
-      {user ? <Stats /> : <AuthForms />}
+      <Bar title={user?.name} onBack={() => go({ page: 'home' })} right={user ? <button className="text-btn" onClick={() => void logout()}>退出</button> : null} />
+      {user ? <Stats /> : <SignIn />}
     </>
   )
 }
 
-function AuthForms() {
+function SignIn() {
   const claims = useAccount((s) => s.claims)
-  const [mode, setMode] = useState<'login' | 'register'>('login')
-  const [username, setUsername] = useState('')
-  const [password, setPassword] = useState('')
-  const [password2, setPassword2] = useState('')
-  const [busy, setBusy] = useState(false)
+  const box = useRef<HTMLDivElement>(null)
+  const [state, setState] = useState<'loading' | 'ready' | 'busy' | 'offline'>('loading')
 
-  const submit = async () => {
-    if (mode === 'register' && password !== password2) return showError('两次密码不一样')
-    setBusy(true)
-    try {
-      if (mode === 'login') await login(username.trim(), password)
-      else await register(username.trim(), password)
-    } catch (e) {
-      showError(errText(e))
-    } finally {
-      setBusy(false)
-    }
-  }
+  useEffect(() => {
+    if (!box.current) return
+    renderGoogleButton(box.current, async (credential) => {
+      setState('busy')
+      try {
+        await signInWithGoogle(credential)
+      } catch (e) {
+        showError(errText(e))
+        setState('ready')
+      }
+    }).then(() => setState('ready'), () => setState('offline'))
+  }, [])
 
   return (
-    <div className="stack">
-      <div className="tabs">
-        <button className={mode === 'login' ? 'on' : ''} onClick={() => setMode('login')}>登录</button>
-        <button className={mode === 'register' ? 'on' : ''} onClick={() => setMode('register')}>注册</button>
-      </div>
-      <form className="stack" onSubmit={(e) => { e.preventDefault(); void submit() }}>
-        <input className="field" aria-label="用户名" placeholder="用户名" autoComplete="username" autoCapitalize="off" value={username} onChange={(e) => setUsername(e.target.value)} />
-        <input className="field" type="password" aria-label="密码" placeholder={mode === 'login' ? '密码' : `密码，至少 ${PASSWORD_MIN} 位`} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} value={password} onChange={(e) => setPassword(e.target.value)} />
-        {mode === 'register' && (
-          <input className="field" type="password" aria-label="再输一次" placeholder="再输一次" autoComplete="new-password" value={password2} onChange={(e) => setPassword2(e.target.value)} />
-        )}
-        <button className="btn brass wide" disabled={busy || !username || !password}>{mode === 'login' ? '登录' : '注册'}</button>
-      </form>
-      {mode === 'register' && <div className="small faint center">密码忘了找不回，记牢</div>}
-      {claims.length > 0 && <div className="small brass center">登录后记入 {claims.length} 局</div>}
+    <div className="signin">
+      <div ref={box} className={`gbtn ${state === 'ready' ? '' : 'hidden'}`} />
+      {state === 'loading' && <div className="faint">…</div>}
+      {state === 'busy' && <div className="faint">登录中…</div>}
+      {state === 'offline' && <div className="muted">连不上 Google，暂时登录不了</div>}
+      <div className="small faint">不登录也能玩，登录后记战绩</div>
+      {claims.length > 0 && <div className="small brass">登录后记入 {claims.length} 局</div>}
+      <a className="small faint" href="./privacy.html">隐私说明</a>
     </div>
   )
 }
 
-function UsernameForm({ onDone }: { onDone: () => void }) {
+function NameForm({ onDone }: { onDone: () => void }) {
   const user = useAccount((s) => s.user)
-  const [name, setName] = useState(user?.username ?? '')
-  const [password, setPassword] = useState('')
+  const [name, setName] = useState(user?.name ?? '')
   const [busy, setBusy] = useState(false)
   const submit = async () => {
     setBusy(true)
     try {
-      await changeUsername(name.trim(), password)
+      await rename(name)
       onDone()
     } catch (e) {
       showError(errText(e))
@@ -79,48 +69,29 @@ function UsernameForm({ onDone }: { onDone: () => void }) {
   }
   return (
     <form className="stack" onSubmit={(e) => { e.preventDefault(); void submit() }}>
-      <input className="field" aria-label="新用户名" placeholder="新用户名" autoComplete="username" autoCapitalize="off" value={name} onChange={(e) => setName(e.target.value)} />
-      <input className="field" type="password" aria-label="密码" placeholder="密码" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
-      <button className="btn brass wide" disabled={busy || !name.trim() || name.trim() === user?.username || !password}>改用户名</button>
-      <div className="small faint center">以后用新名字登录</div>
+      <input className="field" aria-label="昵称" placeholder="昵称" maxLength={NAME_MAX} autoComplete="nickname" value={name} onChange={(e) => setName(e.target.value)} />
+      <button className="btn brass wide" disabled={busy || !name.trim() || name.trim() === user?.name}>改昵称</button>
     </form>
   )
 }
 
-function PasswordForm({ onDone }: { onDone: () => void }) {
-  const [old, setOld] = useState('')
-  const [next, setNext] = useState('')
-  const [next2, setNext2] = useState('')
+function DeleteForm({ onDone }: { onDone: () => void }) {
   const [busy, setBusy] = useState(false)
-  const [done, setDone] = useState(false)
   const submit = async () => {
-    if (next !== next2) return showError('两次新密码不一样')
     setBusy(true)
     try {
-      await changePassword(old, next)
-      setDone(true)
+      await deleteAccount()
+      onDone()
     } catch (e) {
       showError(errText(e))
-    } finally {
       setBusy(false)
     }
   }
-  if (done) {
-    return (
-      <div className="stack">
-        <div className="center">密码改好了，其他设备要重新登录</div>
-        <button className="btn brass wide" onClick={onDone}>好</button>
-      </div>
-    )
-  }
   return (
-    <form className="stack" onSubmit={(e) => { e.preventDefault(); void submit() }}>
-      <input className="field" type="password" aria-label="旧密码" placeholder="旧密码" autoComplete="current-password" value={old} onChange={(e) => setOld(e.target.value)} />
-      <input className="field" type="password" aria-label="新密码" placeholder={`新密码，至少 ${PASSWORD_MIN} 位`} autoComplete="new-password" value={next} onChange={(e) => setNext(e.target.value)} />
-      <input className="field" type="password" aria-label="再输一次" placeholder="再输一次" autoComplete="new-password" value={next2} onChange={(e) => setNext2(e.target.value)} />
-      <button className="btn brass wide" disabled={busy || !old || !next}>改密码</button>
-      <div className="small faint center">改完其他设备要重新登录</div>
-    </form>
+    <div className="stack">
+      <div className="center">删除后战绩没法找回</div>
+      <button className="btn gules wide" disabled={busy} onClick={() => void submit()}>删除账号</button>
+    </div>
   )
 }
 
@@ -129,7 +100,7 @@ function Stats() {
   const [stats, setStats] = useState<StatsInfo | null>(null)
   const [games, setGames] = useState<GameSummary[] | null>(null)
   const [more, setMore] = useState(true)
-  const [sheet, setSheet] = useState<'name' | 'password' | null>(null)
+  const [sheet, setSheet] = useState<'name' | 'delete' | null>(null)
 
   useEffect(() => {
     let alive = true
@@ -204,11 +175,11 @@ function Stats() {
       </div>
 
       <div className="row">
-        <button className="text-btn" onClick={() => setSheet('name')}>改用户名</button>
-        <button className="text-btn" onClick={() => setSheet('password')}>改密码</button>
+        <button className="text-btn" onClick={() => setSheet('name')}>改昵称</button>
+        <button className="text-btn" onClick={() => setSheet('delete')}>删除账号</button>
       </div>
       <Sheet open={sheet !== null} onClose={() => setSheet(null)}>
-        {sheet === 'name' ? <UsernameForm onDone={() => setSheet(null)} /> : <PasswordForm onDone={() => setSheet(null)} />}
+        {sheet === 'name' ? <NameForm onDone={() => setSheet(null)} /> : <DeleteForm onDone={() => setSheet(null)} />}
       </Sheet>
     </div>
   )

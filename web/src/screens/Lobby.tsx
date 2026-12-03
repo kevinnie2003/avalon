@@ -12,7 +12,7 @@ import { shareRoom } from './RoomPage'
 export function Lobby() {
   const { room, seat, status } = useRoom()
   const user = useAccount((s) => s.user)
-  const [name, setName] = useState(() => myName() || user?.username || '')
+  const [name, setName] = useState(() => myName() || user?.name || '')
   const [menu, setMenu] = useState<number | null>(null)
   /** 房主调座位：null 没在调，-1 还没点第一个 */
   const [arrange, setArrange] = useState<number | null>(null)

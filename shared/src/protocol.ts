@@ -101,10 +101,11 @@ export const cleanName = (s: unknown) => String(s ?? '').replace(/\s+/g, ' ').tr
 // ——— HTTP 接口 ———
 export interface UserInfo {
   id: string
-  username: string
+  /** 自己起的昵称，不是 Google 上的名字 */
+  name: string
 }
 
-/** 注册、登录的结果 */
+/** Google 登录的结果 */
 export interface AuthResult {
   session: string
   user: UserInfo
@@ -148,5 +149,5 @@ export interface GameRecord {
   events: LoggedEvent[]
 }
 
-export const USERNAME_RE = /^[\p{L}\p{N}_]{2,16}$/u
-export const PASSWORD_MIN = 8
+/** Google 登录的客户端 ID（公开的，不是密钥）。Google Cloud 项目 avalon-login */
+export const GOOGLE_CLIENT_ID = '277915133475-miv4v305n7i1guh7d8m9jqeiq4t03ob9.apps.googleusercontent.com'

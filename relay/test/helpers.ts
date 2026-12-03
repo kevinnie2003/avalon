@@ -1,6 +1,7 @@
 // 测试用的小工具：开房间、连 WebSocket、记下收到的消息
 import { exports as workerExports } from 'cloudflare:workers'
-import type { AuthResult, ClientMessage, RoomInfo, ServerMessage } from '../../shared/src/protocol'
+import { GOOGLE_CLIENT_ID, type AuthResult, type ClientMessage, type RoomInfo, type ServerMessage } from '../../shared/src/protocol'
+import testKey from './google-test-key.json'
 import type { GameView } from '../../shared/src/view'
 import { QUEST_SIZES } from '../../shared/src/config'
 import type { Role } from '../../shared/src/roles'
@@ -54,11 +55,28 @@ export async function api<T = unknown>(path: string, init: { method?: string; bo
   return { status: res.status, body: (await res.json()) as T }
 }
 
+// ——— 假的 Google 登录：用测试密钥签 ID token（vitest.config.ts 把对应的公钥交给中转） ———
+
+const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+const b64json = (v: unknown) => b64(new TextEncoder().encode(JSON.stringify(v)))
+let signKey: Promise<CryptoKey> | null = null
+
+/** 签一个 Google ID token；claims 和 header 可以覆盖，用来造假的、过期的 token */
+export async function googleToken(claims: Record<string, unknown> = {}, header: Record<string, unknown> = {}): Promise<string> {
+  signKey ??= crypto.subtle.importKey('jwk', testKey.private as JsonWebKey, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign'])
+  const now = Math.floor(Date.now() / 1000)
+  const head = b64json({ alg: 'RS256', kid: 'test-key', typ: 'JWT', ...header })
+  const body = b64json({ iss: 'https://accounts.google.com', aud: GOOGLE_CLIENT_ID, sub: '1000', iat: now, exp: now + 3600, email: 'someone@example.com', name: 'Google 上的名字', ...claims })
+  const sig = new Uint8Array(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', await signKey, new TextEncoder().encode(`${head}.${body}`)))
+  return `${head}.${body}.${b64(sig)}`
+}
+
 let userCount = 0
-export async function register(name?: string): Promise<AuthResult> {
-  const username = name ?? `user_${++userCount}_${Math.floor(Math.random() * 1e6)}`
-  const res = await api<AuthResult>('/auth/register', { body: { username, password: 'password123' } })
-  if (res.status !== 200) throw new Error(`注册失败 ${JSON.stringify(res.body)}`)
+/** 用一个新的（或指定的）Google 账号登录 */
+export async function signIn(sub?: string, name?: string): Promise<AuthResult> {
+  const credential = await googleToken({ sub: sub ?? `sub-${++userCount}-${Math.floor(Math.random() * 1e9)}` })
+  const res = await api<AuthResult>('/auth/google', { body: { credential, name } })
+  if (res.status !== 200) throw new Error(`登录失败 ${JSON.stringify(res.body)}`)
   return res.body
 }
 

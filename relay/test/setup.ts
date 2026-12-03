@@ -6,6 +6,7 @@ declare global {
     interface Env {
       DB: D1Database
       PEPPER: string
+      GOOGLE_JWKS: string
       TEST_MIGRATIONS: import('cloudflare:test').D1Migration[]
     }
   }

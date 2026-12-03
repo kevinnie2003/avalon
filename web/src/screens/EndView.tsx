@@ -71,7 +71,7 @@ export function EndView() {
           <div className="row between small">
             <span className={mine ? 'brass' : 'muted'}>{mine ? '你赢了' : '你输了'}</span>
             {user
-              ? <span className="muted">{pending ? '记录中' : `已记入 ${user.username}`}</span>
+              ? <span className="muted">{pending ? '记录中' : `已记入 ${user.name}`}</span>
               : <button className="text-btn brass" onClick={() => go({ page: 'me' })}>登录记战绩</button>}
             {room.gameId && <button className="text-btn" onClick={() => go({ page: 'game', id: room.gameId! })}>复盘</button>}
           </div>

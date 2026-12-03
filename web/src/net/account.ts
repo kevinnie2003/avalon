@@ -1,6 +1,7 @@
-// 账号：登录状态、注册登录、认领、战绩和复盘的请求
+// 账号：登录状态、Google 登录、认领、战绩和复盘的请求
 import { create } from 'zustand'
 import type { AuthResult, GameRecord, GameSummary, StatsInfo, UserInfo } from '../../../shared/src/protocol'
+import { forgetGoogle } from './google'
 import { RelayError, request } from './relay'
 import { KEYS, load, store } from './storage'
 
@@ -34,29 +35,28 @@ function signedIn(r: AuthResult) {
   void claimAll()
 }
 
-export async function register(username: string, password: string) {
-  signedIn(await request<AuthResult>('/auth/register', { body: { username, password } }))
+/** 用 Google 给的 ID token 登录；第一次登录时昵称先用房间里填过的名字 */
+export async function signInWithGoogle(credential: string) {
+  signedIn(await request<AuthResult>('/auth/google', { body: { credential, name: load<string>(KEYS.name, '') } }))
 }
 
-export async function login(username: string, password: string) {
-  signedIn(await request<AuthResult>('/auth/login', { body: { username, password } }))
-}
-
-/** 改密码：要旧密码，改完其他设备都要重新登录 */
-export async function changePassword(password: string, newPassword: string) {
-  await request<{ ok: true }>('/auth/password', { body: { password, newPassword }, session: session() })
-}
-
-/** 改用户名：要密码，战绩跟着账号走 */
-export async function changeUsername(username: string, password: string) {
-  const r = await request<{ user: UserInfo }>('/auth/username', { body: { username, password }, session: session() })
+export async function rename(name: string) {
+  const r = await request<{ user: UserInfo }>('/auth/name', { body: { name }, session: session() })
   set({ user: r.user })
 }
 
 export async function logout() {
   const s = session()
   set({ session: null, user: null })
+  forgetGoogle()
   if (s) await request('/auth/logout', { body: {}, session: s }).catch(() => {})
+}
+
+/** 删除账号：打过的局留着，但和这个账号断开 */
+export async function deleteAccount() {
+  await request('/auth/delete', { body: {}, session: session() })
+  set({ session: null, user: null })
+  forgetGoogle()
 }
 
 /** 打开页面时确认登录还有效（过期了就退出） */
